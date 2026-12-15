@@ -1,9 +1,9 @@
 {
   "name": "Stream Viewers",
-  "description": "Adds /seestream [user] to show who is watching your stream or another user's, with live toasts. By Noir&Cfno.",
+  "description": "Adds /seestream [user] to show who is watching your stream or another user's, with live toasts and deep debug. By Noir&Cfno.",
   "authors": [
     { "name": "Noir&Cfno" }
   ],
   "main": "index.js",
-  "hash": "streamviewers-4"
+  "hash": "streamviewers-5"
 }
