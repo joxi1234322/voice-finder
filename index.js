@@ -3,7 +3,7 @@
 
   const { metro, plugin, commands, logger } = vendetta;
 
-  const POLL_INTERVAL = 5000;  // ms, how often to re-check viewers while you're streaming
+  const POLL_INTERVAL = 5000;
   const MAX_LISTED = 30;
   const MSG_LIMIT = 1900;
 
@@ -13,10 +13,9 @@
   let pollTimer = null;
   let lastViewerIds = [];
   let streaming = false;
+  let watchedUserId = null; // null = me, otherwise the target user id
 
   const debugInfo = { storeName: null, methodUsed: null, lastError: null };
-
-  /* ---------- helpers ---------- */
 
   function findStore(name) {
     try { return metro.findByStoreName(name); } catch (e) { return null; }
@@ -34,7 +33,6 @@
       const s = findStore(candidates[i]);
       if (s) { debugInfo.storeName = candidates[i]; return s; }
     }
-    // Fallback: look for a module exposing the methods we actually need
     const propSets = [
       ["getViewerIds"],
       ["getAllApplicationStreams"],
@@ -53,10 +51,18 @@
     try { return UserStore.getCurrentUser(); } catch (e) { return null; }
   }
 
+  function getUserById(id) {
+    try { return UserStore.getUser(id) || null; } catch (e) { return null; }
+  }
+
+  function voiceStateFor(userId) {
+    try { return VoiceStateStore.getVoiceStateForUser(userId) || null; } catch (e) { return null; }
+  }
+
   function myVoiceState() {
     const me = currentUser();
     if (!me) return null;
-    try { return VoiceStateStore.getVoiceStateForUser(me.id) || null; } catch (e) { return null; }
+    return voiceStateFor(me.id);
   }
 
   function userName(userId, guildId) {
@@ -84,12 +90,10 @@
     } catch (e) { return "Unknown server"; }
   }
 
-  // Discord builds a stream "key" as guildId (or "call" for DMs) + channelId + userId
   function buildStreamKey(guildId, channelId, userId) {
     return (guildId || "call") + ":" + channelId + ":" + userId;
   }
 
-  // Tries a few known method shapes; returns an array of viewer user IDs, or null if none worked
   function getViewerIds(streamKey) {
     if (!StreamStore) return null;
 
@@ -129,15 +133,16 @@
     return null;
   }
 
-  /* ---------- report ---------- */
-
-  function buildReport() {
+  function buildReportFor(targetId) {
     const me = currentUser();
     if (!me) return "❌ Could not read your own account from the app.";
 
-    const vs = myVoiceState();
+    const isSelf = !targetId || targetId === me.id;
+    const vs = voiceStateFor(targetId || me.id);
+    const who = isSelf ? "You" : userName(targetId, vs && vs.guildId);
+
     if (!vs || !vs.channelId) {
-      return "⚪ You are not in a voice channel right now.";
+      return "⚪ " + (isSelf ? "You are" : who + " is") + " not in a voice channel right now.";
     }
 
     const lines = [
@@ -147,11 +152,12 @@
     ];
 
     if (!vs.selfStream) {
-      lines.push("", "⚪ You are in this channel but not streaming right now.");
+      lines.push("", "⚪ " + (isSelf ? "You are" : who + " is") +
+        " in this channel but not streaming right now.");
       return lines.join("\n");
     }
 
-    const key = buildStreamKey(vs.guildId, vs.channelId, me.id);
+    const key = buildStreamKey(vs.guildId, vs.channelId, targetId || me.id);
     const ids = getViewerIds(key);
 
     lines.push("");
@@ -161,7 +167,7 @@
       return lines.join("\n");
     }
 
-    const others = ids.filter(function (id) { return id !== me.id; });
+    const others = ids.filter(function (id) { return id !== (targetId || me.id); });
     lines.push("👀 **Watching now (" + others.length + "):**");
     if (!others.length) {
       lines.push("No one is watching yet.");
@@ -174,8 +180,6 @@
     return lines.join("\n");
   }
 
-  /* ---------- live polling while streaming ---------- */
-
   function notify(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
@@ -183,37 +187,41 @@
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     streaming = false;
+    watchedUserId = null;
   }
 
   function pollTick() {
-    const vs = myVoiceState();
+    const me = currentUser();
+    if (!me) return;
+    const targetId = watchedUserId || me.id;
+    const vs = voiceStateFor(targetId);
     if (!vs || !vs.channelId || !vs.selfStream) {
       stopPolling();
       return;
     }
-    const me = currentUser();
-    if (!me) return;
-    const key = buildStreamKey(vs.guildId, vs.channelId, me.id);
+    const key = buildStreamKey(vs.guildId, vs.channelId, targetId);
     const ids = getViewerIds(key);
-    if (ids === null) return; // can't read viewers on this client build; stay silent, /seestream still works for a static check
+    if (ids === null) return;
 
-    const others = ids.filter(function (id) { return id !== me.id; });
+    const others = ids.filter(function (id) { return id !== targetId; });
     const newOnes = others.filter(function (id) { return lastViewerIds.indexOf(id) === -1; });
     const left = lastViewerIds.filter(function (id) { return others.indexOf(id) === -1; });
+    const label = targetId === me.id ? "your stream" : userName(targetId, vs.guildId) + "'s stream";
 
     newOnes.forEach(function (id) {
-      notify("👀 " + userName(id, vs.guildId) + " started watching your stream");
+      notify("👀 " + userName(id, vs.guildId) + " started watching " + label);
     });
     left.forEach(function (id) {
-      notify("➡️ " + userName(id, vs.guildId) + " stopped watching");
+      notify("➡️ " + userName(id, vs.guildId) + " stopped watching " + label);
     });
     lastViewerIds = others;
   }
 
-  function startPolling() {
-    if (pollTimer) return;
-    streaming = true;
+  function startPolling(targetId) {
+    if (pollTimer) stopPolling();
+    watchedUserId = targetId || null;
     lastViewerIds = [];
+    streaming = true;
     pollTimer = setInterval(pollTick, POLL_INTERVAL);
     pollTick();
   }
@@ -223,17 +231,16 @@
       const me = currentUser();
       if (!me) return;
       const list = (payload && payload.voiceStates) || [];
-      const mine = list.filter(function (vs) { return vs && vs.userId === me.id; })[0];
+      const targetId = watchedUserId || me.id;
+      const mine = list.filter(function (vs) { return vs && vs.userId === targetId; })[0];
       if (!mine) return;
       if (mine.channelId && mine.selfStream && !streaming) {
-        startPolling();
+        startPolling(targetId === me.id ? null : targetId);
       } else if ((!mine.channelId || !mine.selfStream) && streaming) {
         stopPolling();
       }
     } catch (e) {}
   }
-
-  /* ---------- sending replies (local only: only you can see them) ---------- */
 
   function splitMessage(text) {
     const parts = [];
@@ -267,8 +274,6 @@
     try { vendetta.ui.toasts.showToast("Stream Viewers: could not show reply"); } catch (e) {}
   }
 
-  /* ---------- plugin lifecycle ---------- */
-
   function step(errors, label, fn) {
     try {
       fn();
@@ -278,9 +283,34 @@
     }
   }
 
+  function getArg(args, name) {
+    if (Array.isArray(args)) {
+      const a = args.find(function (x) { return x && x.name === name; });
+      return a ? a.value : undefined;
+    }
+    return args ? args[name] : undefined;
+  }
+
+  function parseUserId(input) {
+    const s = String(input || "").trim();
+    const m = s.match(/<@!?(\d+)>/);
+    if (m) return m[1];
+    const d = s.replace(/\D/g, "");
+    return /^\d{15,21}$/.test(d) ? d : null;
+  }
+
   function executeSeeStream(args, ctx) {
     try {
-      reply(ctx, buildReport());
+      const raw = getArg(args, "user");
+      let targetId = null;
+      if (raw) {
+        targetId = parseUserId(raw);
+        if (!targetId) {
+          reply(ctx, "❌ Give a valid user ID, mention, or leave it empty for yourself.");
+          return;
+        }
+      }
+      reply(ctx, buildReportFor(targetId));
     } catch (e) {
       reply(ctx, "❌ Stream Viewers error: " + (e && e.message ? e.message : e));
     }
@@ -292,7 +322,8 @@
       "Store found: " + (debugInfo.storeName || "none"),
       "Method that worked: " + (debugInfo.methodUsed || "none yet"),
       "Last error: " + (debugInfo.lastError || "none"),
-      "Currently polling: " + (streaming ? "yes" : "no")
+      "Currently polling: " + (streaming ? "yes" : "no"),
+      "Watched user: " + (watchedUserId || "(self)")
     ];
     reply(ctx, lines.join("\n"));
   }
@@ -327,9 +358,16 @@
         unregisterSee = commands.registerCommand({
           name: "seestream",
           displayName: "seestream",
-          description: "Show who is watching your current stream",
-          displayDescription: "Show who is watching your current stream",
-          options: [],
+          description: "Show who is watching your stream (or another user's)",
+          displayDescription: "Show who is watching your stream (or another user's)",
+          options: [{
+            name: "user",
+            displayName: "user",
+            description: "Optional: user ID or @mention to check their stream",
+            displayDescription: "Optional: user ID or @mention to check their stream",
+            required: false,
+            type: 3
+          }],
           applicationId: "-1",
           inputType: 1,
           type: 1,
@@ -341,8 +379,8 @@
         unregisterDebug = commands.registerCommand({
           name: "seestreamdebug",
           displayName: "seestreamdebug",
-          description: "Show which internal module Stream Viewers is using (for troubleshooting)",
-          displayDescription: "Show which internal module Stream Viewers is using (for troubleshooting)",
+          description: "Show which internal module Stream Viewers is using",
+          displayDescription: "Show which internal module Stream Viewers is using",
           options: [],
           applicationId: "-1",
           inputType: 1,
@@ -351,10 +389,9 @@
         });
       });
 
-      // If you're already streaming when the plugin loads, start watching right away
       step(errors, "resume", function () {
         const vs = myVoiceState();
-        if (vs && vs.channelId && vs.selfStream) startPolling();
+        if (vs && vs.channelId && vs.selfStream) startPolling(null);
       });
 
       try {
