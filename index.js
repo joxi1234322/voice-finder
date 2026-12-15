@@ -19,8 +19,7 @@
     methodUsed: null,
     lastError: null,
     lastKey: null,
-    allStores: [],
-    scanResults: []
+    allStores: []
   };
 
   function findStore(name) {
