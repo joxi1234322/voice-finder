@@ -1,0 +1,9 @@
+{
+  "name": "Stream Viewers",
+  "description": "Adds /seestream to show who is currently watching your screen-share in voice, with live toasts when someone starts or stops watching. By Noir&Cfno.",
+  "authors": [
+    { "name": "Noir&Cfno" }
+  ],
+  "main": "index.js",
+  "hash": "streamviewers-1"
+}
