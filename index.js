@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const { metro, plugin, commands, logger } = vendetta;
+  const { metro, commands, logger } = vendetta;
 
   const POLL_INTERVAL = 5000;
   const MAX_LISTED = 30;
@@ -13,9 +13,11 @@
   let pollTimer = null;
   let lastViewerIds = [];
   let streaming = false;
-  let watchedUserId = null; // null = me, otherwise the target user id
+  let watchedUserId = null;
 
   const debugInfo = { storeName: null, methodUsed: null, lastError: null };
+
+  /* ---------- helpers ---------- */
 
   function findStore(name) {
     try { return metro.findByStoreName(name); } catch (e) { return null; }
@@ -49,10 +51,6 @@
 
   function currentUser() {
     try { return UserStore.getCurrentUser(); } catch (e) { return null; }
-  }
-
-  function getUserById(id) {
-    try { return UserStore.getUser(id) || null; } catch (e) { return null; }
   }
 
   function voiceStateFor(userId) {
@@ -133,6 +131,8 @@
     return null;
   }
 
+  /* ---------- report ---------- */
+
   function buildReportFor(targetId) {
     const me = currentUser();
     if (!me) return "❌ Could not read your own account from the app.";
@@ -179,6 +179,8 @@
     }
     return lines.join("\n");
   }
+
+  /* ---------- live polling ---------- */
 
   function notify(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
@@ -242,6 +244,8 @@
     } catch (e) {}
   }
 
+  /* ---------- replies ---------- */
+
   function splitMessage(text) {
     const parts = [];
     let cur = "";
@@ -274,6 +278,8 @@
     try { vendetta.ui.toasts.showToast("Stream Viewers: could not show reply"); } catch (e) {}
   }
 
+  /* ---------- args ---------- */
+
   function step(errors, label, fn) {
     try {
       fn();
@@ -298,6 +304,8 @@
     const d = s.replace(/\D/g, "");
     return /^\d{15,21}$/.test(d) ? d : null;
   }
+
+  /* ---------- commands ---------- */
 
   function executeSeeStream(args, ctx) {
     try {
@@ -327,6 +335,8 @@
     ];
     reply(ctx, lines.join("\n"));
   }
+
+  /* ---------- lifecycle ---------- */
 
   return {
     onLoad: function () {
