@@ -3,7 +3,7 @@
 
   const { metro, commands, logger } = vendetta;
 
-  const POLL_INTERVAL = 5000;
+  const POLL_INTERVAL = 4000;
   const MAX_LISTED = 30;
   const MSG_LIMIT = 1900;
 
@@ -12,41 +12,44 @@
   let unregisterSee = null, unregisterDebug = null;
   let pollTimer = null;
   let lastViewerIds = [];
-  let streaming = false;
   let watchedUserId = null;
+  let lastKeyUsed = null;
 
-  const debugInfo = { storeName: null, methodUsed: null, lastError: null };
-
-  /* ---------- helpers ---------- */
+  const debugInfo = { storeName: null, methodUsed: null, lastError: null, lastKey: null, allStores: [] };
 
   function findStore(name) {
     try { return metro.findByStoreName(name); } catch (e) { return null; }
   }
 
-  function findStreamStore() {
+  function findStreamStores() {
+    const found = [];
     const candidates = [
       "ApplicationStreamingStore",
       "StreamerModeStore",
       "RTCStreamStore",
       "StreamStore",
-      "VoiceChannelEffectStore"
+      "VoiceChannelEffectStore",
+      "StageChannelStore",
+      "VoiceStateStore"
     ];
-    for (let i = 0; i < candidates.length; i++) {
-      const s = findStore(candidates[i]);
-      if (s) { debugInfo.storeName = candidates[i]; return s; }
-    }
+    candidates.forEach(function (name) {
+      const s = findStore(name);
+      if (s) found.push({ name: name, store: s });
+    });
     const propSets = [
       ["getViewerIds"],
       ["getAllApplicationStreams"],
-      ["getStreamerActiveStreamMetadata"]
+      ["getStreamerActiveStreamMetadata"],
+      ["getStreamForUser"],
+      ["getViewerIdsForStream"]
     ];
-    for (let i = 0; i < propSets.length; i++) {
+    propSets.forEach(function (props) {
       try {
-        const s = metro.findByProps.apply(metro, propSets[i]);
-        if (s) { debugInfo.storeName = "(found via props: " + propSets[i][0] + ")"; return s; }
+        const s = metro.findByProps.apply(metro, props);
+        if (s) found.push({ name: "(props:" + props[0] + ")", store: s });
       } catch (e) {}
-    }
-    return null;
+    });
+    return found;
   }
 
   function currentUser() {
@@ -55,12 +58,6 @@
 
   function voiceStateFor(userId) {
     try { return VoiceStateStore.getVoiceStateForUser(userId) || null; } catch (e) { return null; }
-  }
-
-  function myVoiceState() {
-    const me = currentUser();
-    if (!me) return null;
-    return voiceStateFor(me.id);
   }
 
   function userName(userId, guildId) {
@@ -88,50 +85,83 @@
     } catch (e) { return "Unknown server"; }
   }
 
-  function buildStreamKey(guildId, channelId, userId) {
-    return (guildId || "call") + ":" + channelId + ":" + userId;
+  // Try ALL known key formats
+  function buildKeys(guildId, channelId, userId) {
+    const g = guildId || "call";
+    return [
+      g + ":" + channelId + ":" + userId,
+      channelId + ":" + userId,
+      userId + ":" + channelId,
+      channelId,
+      g + ":" + userId,
+      userId
+    ];
   }
 
-  function getViewerIds(streamKey) {
-    if (!StreamStore) return null;
-
-    try {
-      if (typeof StreamStore.getViewerIds === "function") {
-        const v = StreamStore.getViewerIds(streamKey);
-        if (v) {
-          debugInfo.methodUsed = "getViewerIds";
-          return Array.isArray(v) ? v.slice() : Object.keys(v);
-        }
-      }
-    } catch (e) { debugInfo.lastError = "getViewerIds: " + (e && e.message ? e.message : e); }
-
-    try {
-      if (typeof StreamStore.getAllApplicationStreams === "function") {
-        const all = StreamStore.getAllApplicationStreams() || {};
-        const s = all[streamKey];
-        if (s) {
-          debugInfo.methodUsed = "getAllApplicationStreams";
-          const viewers = s.viewerIds || s.viewers || null;
-          if (viewers) return Array.isArray(viewers) ? viewers.slice() : Object.keys(viewers);
-        }
-      }
-    } catch (e) { debugInfo.lastError = "getAllApplicationStreams: " + (e && e.message ? e.message : e); }
-
-    try {
-      if (typeof StreamStore.getStreamerActiveStreamMetadata === "function") {
-        const meta = StreamStore.getStreamerActiveStreamMetadata();
-        if (meta) {
-          debugInfo.methodUsed = "getStreamerActiveStreamMetadata";
-          const viewers = meta.viewerIds || meta.viewers || null;
-          if (viewers) return Array.isArray(viewers) ? viewers.slice() : Object.keys(viewers);
-        }
-      }
-    } catch (e) { debugInfo.lastError = "getStreamerActiveStreamMetadata: " + (e && e.message ? e.message : e); }
-
+  function extractViewers(obj) {
+    if (!obj) return null;
+    if (Array.isArray(obj)) return obj.slice();
+    if (typeof obj === "object") {
+      const v = obj.viewerIds || obj.viewers || obj.viewer_ids || obj.viewerList;
+      if (v) return Array.isArray(v) ? v.slice() : Object.keys(v);
+    }
     return null;
   }
 
-  /* ---------- report ---------- */
+  function getViewerIdsFromStore(store, key) {
+    if (!store) return null;
+    const methods = [
+      "getViewerIds",
+      "getViewerIdsForStream",
+      "getStreamViewerIds"
+    ];
+    for (let i = 0; i < methods.length; i++) {
+      const m = methods[i];
+      if (typeof store[m] === "function") {
+        try {
+          const v = store[m](key);
+          const ex = extractViewers(v);
+          if (ex) { debugInfo.methodUsed = m; debugInfo.lastKey = key; return ex; }
+        } catch (e) { debugInfo.lastError = m + ": " + (e && e.message ? e.message : e); }
+      }
+    }
+    // Try getAllApplicationStreams
+    if (typeof store.getAllApplicationStreams === "function") {
+      try {
+        const all = store.getAllApplicationStreams() || {};
+        const s = all[key];
+        if (s) {
+          const ex = extractViewers(s);
+          if (ex) { debugInfo.methodUsed = "getAllApplicationStreams"; debugInfo.lastKey = key; return ex; }
+        }
+      } catch (e) { debugInfo.lastError = "getAllApplicationStreams: " + (e && e.message ? e.message : e); }
+    }
+    // Try getStreamForUser
+    if (typeof store.getStreamForUser === "function") {
+      try {
+        const s = store.getStreamForUser(key);
+        const ex = extractViewers(s);
+        if (ex) { debugInfo.methodUsed = "getStreamForUser"; debugInfo.lastKey = key; return ex; }
+      } catch (e) { debugInfo.lastError = "getStreamForUser: " + (e && e.message ? e.message : e); }
+    }
+    return null;
+  }
+
+  function getViewerIds(guildId, channelId, userId) {
+    const stores = debugInfo.allStores;
+    const keys = buildKeys(guildId, channelId, userId);
+    for (let s = 0; s < stores.length; s++) {
+      const entry = stores[s];
+      for (let k = 0; k < keys.length; k++) {
+        const result = getViewerIdsFromStore(entry.store, keys[k]);
+        if (result) {
+          debugInfo.storeName = entry.name;
+          return result;
+        }
+      }
+    }
+    return null;
+  }
 
   function buildReportFor(targetId) {
     const me = currentUser();
@@ -157,13 +187,12 @@
       return lines.join("\n");
     }
 
-    const key = buildStreamKey(vs.guildId, vs.channelId, targetId || me.id);
-    const ids = getViewerIds(key);
+    const ids = getViewerIds(vs.guildId, vs.channelId, targetId || me.id);
 
     lines.push("");
     if (ids === null) {
       lines.push("⚠️ Could not read the viewer list on this client version.");
-      lines.push("Run /seestreamdebug and send me what it shows so I can fix the exact store/method name.");
+      lines.push("Run /seestreamdebug and send me what it shows.");
       return lines.join("\n");
     }
 
@@ -171,6 +200,7 @@
     lines.push("👀 **Watching now (" + others.length + "):**");
     if (!others.length) {
       lines.push("No one is watching yet.");
+      lines.push("(Key used: `" + (debugInfo.lastKey || "?") + "`)");
     } else {
       others.slice(0, MAX_LISTED).forEach(function (id) {
         lines.push("• " + userName(id, vs.guildId));
@@ -180,16 +210,12 @@
     return lines.join("\n");
   }
 
-  /* ---------- live polling ---------- */
-
   function notify(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
 
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    streaming = false;
-    watchedUserId = null;
   }
 
   function pollTick() {
@@ -198,11 +224,10 @@
     const targetId = watchedUserId || me.id;
     const vs = voiceStateFor(targetId);
     if (!vs || !vs.channelId || !vs.selfStream) {
-      stopPolling();
+      lastViewerIds = [];
       return;
     }
-    const key = buildStreamKey(vs.guildId, vs.channelId, targetId);
-    const ids = getViewerIds(key);
+    const ids = getViewerIds(vs.guildId, vs.channelId, targetId);
     if (ids === null) return;
 
     const others = ids.filter(function (id) { return id !== targetId; });
@@ -220,31 +245,16 @@
   }
 
   function startPolling(targetId) {
-    if (pollTimer) stopPolling();
+    if (pollTimer) clearInterval(pollTimer);
     watchedUserId = targetId || null;
     lastViewerIds = [];
-    streaming = true;
     pollTimer = setInterval(pollTick, POLL_INTERVAL);
     pollTick();
   }
 
-  function onVoiceStateUpdates(payload) {
-    try {
-      const me = currentUser();
-      if (!me) return;
-      const list = (payload && payload.voiceStates) || [];
-      const targetId = watchedUserId || me.id;
-      const mine = list.filter(function (vs) { return vs && vs.userId === targetId; })[0];
-      if (!mine) return;
-      if (mine.channelId && mine.selfStream && !streaming) {
-        startPolling(targetId === me.id ? null : targetId);
-      } else if ((!mine.channelId || !mine.selfStream) && streaming) {
-        stopPolling();
-      }
-    } catch (e) {}
+  function onVoiceStateUpdates() {
+    // Just keep polling — no need to react to events
   }
-
-  /* ---------- replies ---------- */
 
   function splitMessage(text) {
     const parts = [];
@@ -278,12 +288,8 @@
     try { vendetta.ui.toasts.showToast("Stream Viewers: could not show reply"); } catch (e) {}
   }
 
-  /* ---------- args ---------- */
-
   function step(errors, label, fn) {
-    try {
-      fn();
-    } catch (e) {
+    try { fn(); } catch (e) {
       errors.push(label + ": " + (e && e.message ? e.message : e));
       try { logger.error("[StreamViewers] " + label + " failed", e); } catch (e2) {}
     }
@@ -305,8 +311,6 @@
     return /^\d{15,21}$/.test(d) ? d : null;
   }
 
-  /* ---------- commands ---------- */
-
   function executeSeeStream(args, ctx) {
     try {
       const raw = getArg(args, "user");
@@ -314,7 +318,7 @@
       if (raw) {
         targetId = parseUserId(raw);
         if (!targetId) {
-          reply(ctx, "❌ Give a valid user ID, mention, or leave it empty for yourself.");
+          reply(ctx, "❌ Give a valid user ID or @mention, or leave empty for yourself.");
           return;
         }
       }
@@ -327,16 +331,16 @@
   function executeDebug(args, ctx) {
     const lines = [
       "🛠️ **Stream Viewers — debug**",
-      "Store found: " + (debugInfo.storeName || "none"),
+      "Stores checked: " + debugInfo.allStores.map(function (x) { return x.name; }).join(", "),
+      "Store that worked: " + (debugInfo.storeName || "none"),
       "Method that worked: " + (debugInfo.methodUsed || "none yet"),
+      "Last key: " + (debugInfo.lastKey || "none"),
       "Last error: " + (debugInfo.lastError || "none"),
-      "Currently polling: " + (streaming ? "yes" : "no"),
+      "Polling: " + (pollTimer ? "yes" : "no"),
       "Watched user: " + (watchedUserId || "(self)")
     ];
     reply(ctx, lines.join("\n"));
   }
-
-  /* ---------- lifecycle ---------- */
 
   return {
     onLoad: function () {
@@ -355,13 +359,16 @@
         if (!UserStore) throw new Error("UserStore not found");
       });
 
-      step(errors, "stream-store", function () {
-        StreamStore = findStreamStore();
-        if (!StreamStore) throw new Error("no viewer-list store found yet — /seestreamdebug will still load");
+      step(errors, "stream-stores", function () {
+        debugInfo.allStores = findStreamStores();
+        if (!debugInfo.allStores.length) throw new Error("no stream store found");
+        StreamStore = debugInfo.allStores[0].store;
       });
 
       step(errors, "events", function () {
-        FluxDispatcher.subscribe("VOICE_STATE_UPDATES", onVoiceStateUpdates);
+        if (FluxDispatcher) {
+          FluxDispatcher.subscribe("VOICE_STATE_UPDATES", onVoiceStateUpdates);
+        }
       });
 
       step(errors, "command-see", function () {
@@ -373,8 +380,8 @@
           options: [{
             name: "user",
             displayName: "user",
-            description: "Optional: user ID or @mention to check their stream",
-            displayDescription: "Optional: user ID or @mention to check their stream",
+            description: "Optional: user ID or @mention",
+            displayDescription: "Optional: user ID or @mention",
             required: false,
             type: 3
           }],
@@ -389,8 +396,8 @@
         unregisterDebug = commands.registerCommand({
           name: "seestreamdebug",
           displayName: "seestreamdebug",
-          description: "Show which internal module Stream Viewers is using",
-          displayDescription: "Show which internal module Stream Viewers is using",
+          description: "Debug info for Stream Viewers",
+          displayDescription: "Debug info for Stream Viewers",
           options: [],
           applicationId: "-1",
           inputType: 1,
@@ -399,9 +406,9 @@
         });
       });
 
-      step(errors, "resume", function () {
-        const vs = myVoiceState();
-        if (vs && vs.channelId && vs.selfStream) startPolling(null);
+      // Always start polling — no event dependency
+      step(errors, "start", function () {
+        startPolling(null);
       });
 
       try {
