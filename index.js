@@ -7,6 +7,11 @@
   const MAX_LISTED = 30;
   const MSG_LIMIT = 1900;
   const STREAM_EVENTS = ["STREAM_CREATE", "STREAM_UPDATE", "STREAM_DELETE"];
+  const PEEK_TIMEOUT = 4000;
+  const PEEK_SETTLE = 800;
+  const PEEK_COOLDOWN = 10000;
+  const OP_STREAM_DELETE = 19;
+  const OP_STREAM_WATCH = 20;
 
   let VoiceStateStore, UserStore, ChannelStore, GuildStore, GuildMemberStore;
   let FluxDispatcher, messageUtil, streamKeyUtil;
@@ -14,6 +19,7 @@
   let pollTimer = null, debounceTimer = null;
   let lastViewerIds = [];
   let watchedUserId = null;
+  let activePeek = null, lastPeekAt = 0;
 
   const debugInfo = {
     storeName: null,
@@ -171,7 +177,7 @@
   }
 
   // Returns an array (possibly EMPTY = nobody watching) or null if the list
-  // could not be read at all.
+  // could not be read at all. Only meaningful if you own or watch the stream.
   function getViewerIds(guildId, channelId, userId) {
     const keys = candidateKeys(guildId, channelId, userId);
     debugInfo.lastTried = keys;
@@ -194,6 +200,83 @@
       }
     }
     return readOk ? [] : null;
+  }
+
+  // "this" = already watching the target, "other" = watching someone else.
+  function watchingState(ownerId, myId, guildId, channelId) {
+    let other = false;
+    for (let s = 0; s < debugInfo.allStores.length; s++) {
+      const store = debugInfo.allStores[s].store;
+      if (typeof store.getAllActiveStreams !== "function") continue;
+      try {
+        const active = Object.values(store.getAllActiveStreams() || {});
+        for (let i = 0; i < active.length; i++) {
+          if (!active[i]) continue;
+          if (active[i].ownerId === ownerId) return "this";
+          if (active[i].ownerId !== myId) other = true;
+        }
+      } catch (e) { debugInfo.lastError = "getAllActiveStreams: " + msg(e); }
+    }
+    const ids = getViewerIds(guildId, channelId, ownerId);
+    if (ids && ids.indexOf(myId) !== -1) return "this";
+    return other ? "other" : null;
+  }
+
+  function gatewaySocket() {
+    try {
+      const store = findStore("GatewayConnectionStore") || metro.findByProps("getSocket");
+      const socket = store && store.getSocket();
+      return socket && typeof socket.send === "function" ? socket : null;
+    } catch (e) {
+      debugInfo.lastError = "socket: " + msg(e);
+      return null;
+    }
+  }
+
+  function finishPeek(error) {
+    const p = activePeek;
+    if (!p) return;
+    activePeek = null;
+    clearTimeout(p.timeout);
+    clearTimeout(p.settle);
+    try {
+      p.socket.send(OP_STREAM_DELETE, { stream_key: p.key });
+    } catch (e) {
+      error = "Could not leave the stream, close it manually (" + msg(e) + ")";
+    }
+    if (error) debugInfo.lastError = "peek: " + error;
+    try { p.done(p.ids, error); } catch (e) { debugInfo.lastError = "peek: " + msg(e); }
+  }
+
+  function onPeekData(ev) {
+    const p = activePeek;
+    if (!p || !ev || (ev.streamKey || ev.stream_key) !== p.key) return;
+    const ids = ev.viewerIds || ev.viewer_ids;
+    if (!ids) return;
+    p.ids = ids.slice();
+    // Wait a moment for a follow-up update, then leave.
+    clearTimeout(p.settle);
+    p.settle = setTimeout(function () { finishPeek(null); }, PEEK_SETTLE);
+  }
+
+  function onPeekDelete(ev) {
+    const p = activePeek;
+    if (!p || !ev || (ev.streamKey || ev.stream_key) !== p.key) return;
+    finishPeek(p.ids ? null : (ev.reason || "stream closed"));
+  }
+
+  // Briefly joins the stream to receive its viewer list, then leaves.
+  function peek(key, done) {
+    const socket = gatewaySocket();
+    if (!socket || !FluxDispatcher) return done(null, "gateway socket or dispatcher not found");
+    activePeek = { key: key, socket: socket, done: done, ids: null, settle: null, timeout: null };
+    activePeek.timeout = setTimeout(function () {
+      finishPeek(activePeek && activePeek.ids ? null : "no reply from Discord");
+    }, PEEK_TIMEOUT);
+    lastPeekAt = Date.now();
+    debugInfo.lastKey = key;
+    try { socket.send(OP_STREAM_WATCH, { stream_key: key }); }
+    catch (e) { finishPeek(msg(e)); }
   }
 
   function deepScanForViewers(obj, depth, path, results, seen) {
@@ -226,9 +309,20 @@
     return results;
   }
 
-  function buildReportFor(targetId) {
+  function viewerBlock(ids, guildId, skip) {
+    const others = ids.filter(function (id) { return skip.indexOf(id) === -1; });
+    const lines = ["👀 **Watching now (" + others.length + "):**"];
+    if (!others.length) lines.push("No one is watching.");
+    others.slice(0, MAX_LISTED).forEach(function (id) {
+      lines.push("• " + userName(id, guildId));
+    });
+    if (others.length > MAX_LISTED) lines.push("…and " + (others.length - MAX_LISTED) + " more");
+    return lines;
+  }
+
+  function sendReport(targetId, send) {
     const me = currentUser();
-    if (!me) return "❌ Could not read your own account from the app.";
+    if (!me) return send("❌ Could not read your own account from the app.");
 
     const ownerId = targetId || me.id;
     const isSelf = ownerId === me.id;
@@ -237,41 +331,48 @@
     const who = isSelf ? "You" : userName(ownerId, gid);
 
     if (!vs || !vs.channelId) {
-      return "⚪ " + (isSelf ? "You are" : who + " is") + " not in a voice channel right now.";
+      return send("⚪ " + (isSelf ? "You are" : who + " is") + " not in a voice channel right now.");
     }
 
-    const lines = [
+    const head = [
       "📺 **Stream Viewers**",
       "🔊 **Channel:** " + channelName(vs.channelId),
-      "🏠 **Server:** " + guildName(gid)
+      "🏠 **Server:** " + guildName(gid),
+      ""
     ];
+    function finish(extra) { send(head.concat(extra).join("\n")); }
 
     if (!vs.selfStream) {
-      lines.push("", "⚪ " + (isSelf ? "You are" : who + " is") +
-        " in this channel but not streaming right now.");
-      return lines.join("\n");
+      return finish(["⚪ " + (isSelf ? "You are" : who + " is") +
+        " in this channel but not streaming right now."]);
     }
 
-    const ids = getViewerIds(gid, vs.channelId, ownerId);
+    const watching = isSelf ? null : watchingState(ownerId, me.id, gid, vs.channelId);
 
-    lines.push("");
-    if (ids === null) {
-      lines.push("⚠️ Could not read the viewer list.");
-      lines.push("Run /seestreamdebug and send me the output.");
-      return lines.join("\n");
+    if (isSelf || watching === "this") {
+      const ids = getViewerIds(gid, vs.channelId, ownerId);
+      return finish(ids ? viewerBlock(ids, gid, [ownerId])
+        : ["⚠️ Could not read the viewer list.", "Run /seestreamdebug and send me the output."]);
     }
 
-    const others = ids.filter(function (id) { return id !== ownerId; });
-    lines.push("👀 **Watching now (" + others.length + "):**");
-    if (!others.length) {
-      lines.push("No one is watching yet.");
-    } else {
-      others.slice(0, MAX_LISTED).forEach(function (id) {
-        lines.push("• " + userName(id, gid));
-      });
-      if (others.length > MAX_LISTED) lines.push("…and " + (others.length - MAX_LISTED) + " more");
+    const mine = voiceStateFor(me.id);
+    if (!mine || mine.channelId !== vs.channelId) {
+      return finish(["⚠️ Viewer list unavailable: join the same voice channel first."]);
     }
-    return lines.join("\n");
+    if (watching === "other") {
+      return finish(["⚠️ Stop watching the other stream first, then try again."]);
+    }
+    if (activePeek) return finish(["⏳ A peek is already running."]);
+    const wait = Math.ceil((lastPeekAt + PEEK_COOLDOWN - Date.now()) / 1000);
+    if (wait > 0) return finish(["⏳ Wait " + wait + "s before peeking again."]);
+
+    peek(candidateKeys(gid, vs.channelId, ownerId)[0], function (ids, error) {
+      const out = ids
+        ? viewerBlock(ids, gid, [ownerId, me.id])
+        : ["⚠️ Peek failed: " + (error || "no data")];
+      if (ids && error) out.push("⚠️ " + error);
+      finish(out);
+    });
   }
 
   function notify(text) {
@@ -394,7 +495,7 @@
           return;
         }
       }
-      reply(ctx, buildReportFor(targetId));
+      sendReport(targetId, function (text) { reply(ctx, text); });
     } catch (e) {
       reply(ctx, "❌ Stream Viewers error: " + msg(e));
     }
@@ -409,6 +510,7 @@
       "Last key: " + (debugInfo.lastKey || "none"),
       "Keys tried: " + (debugInfo.lastTried.length ? debugInfo.lastTried.join(" | ") : "none"),
       "Last error: " + (debugInfo.lastError || "none"),
+      "Gateway socket: " + (gatewaySocket() ? "found" : "missing"),
       "Polling: " + (pollTimer ? "yes" : "no"),
       "Watched user: " + (watchedUserId || "(self)")
     ];
@@ -467,6 +569,9 @@
       step(errors, "events", function () {
         if (FluxDispatcher) {
           STREAM_EVENTS.forEach(function (ev) { FluxDispatcher.subscribe(ev, onStreamEvent); });
+          FluxDispatcher.subscribe("STREAM_CREATE", onPeekData);
+          FluxDispatcher.subscribe("STREAM_UPDATE", onPeekData);
+          FluxDispatcher.subscribe("STREAM_DELETE", onPeekDelete);
         }
       });
 
@@ -515,9 +620,13 @@
     },
 
     onUnload: function () {
+      finishPeek("plugin unloaded");
       try {
         if (FluxDispatcher) {
           STREAM_EVENTS.forEach(function (ev) { FluxDispatcher.unsubscribe(ev, onStreamEvent); });
+          FluxDispatcher.unsubscribe("STREAM_CREATE", onPeekData);
+          FluxDispatcher.unsubscribe("STREAM_UPDATE", onPeekData);
+          FluxDispatcher.unsubscribe("STREAM_DELETE", onPeekDelete);
         }
       } catch (e) {}
       try { if (unregisterSee) unregisterSee(); } catch (e) {}
